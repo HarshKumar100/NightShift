@@ -209,6 +209,9 @@ export function loadConfig(options = {}) {
     omega: {
       bin: readString(env, 'OMEGA_BIN', 'omega'),
       backend: readString(env, 'OMEGA_BACKEND', ''),
+      // Optional model key, passed to the Omega child as GEMINI_API_KEY when set.
+      // Read from the environment or .env; never logged (see secretsOf).
+      apiKey: readString(env, 'GEMINI_API_KEY', ''),
       probe: readBool(env, 'OMEGA_PROBE', true),
       probeTimeoutMs: readInt(env, 'OMEGA_PROBE_TIMEOUT_MS', 20000),
       turnTimeoutMs: readInt(env, 'OMEGA_TURN_TIMEOUT_MS', 300000),
@@ -326,6 +329,7 @@ export function loadConfig(options = {}) {
     omega: {
       bin: config.omega.bin,
       backend: config.omega.backend || '(profile default)',
+      apiKey: config.omega.apiKey ? '(set, never logged)' : '(unset)',
       probe: config.omega.probe,
       probeTimeoutMs: config.omega.probeTimeoutMs,
       turnTimeoutMs: config.omega.turnTimeoutMs,
@@ -349,5 +353,5 @@ export function redact(text, secrets = []) {
 
 /** Collect the values that must never appear in a log, report or audit line. */
 export function secretsOf(config) {
-  return [config?.sonar?.token].filter(Boolean);
+  return [config?.sonar?.token, config?.omega?.apiKey].filter(Boolean);
 }

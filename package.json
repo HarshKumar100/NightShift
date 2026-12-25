@@ -5,14 +5,14 @@
   "description": "Tech Debt Night Crew: overnight SonarQube tech-debt fixing agent with Omega orchestration and Tirion fixes.",
   "type": "module",
   "engines": {
-    "node": ">=20.12.0"
+    "node": ">=22.18.0"
   },
   "scripts": {
     "demo": "node src/index.mjs --demo",
     "dry-run": "node src/index.mjs --demo --dry-run",
     "start": "node src/index.mjs",
     "verify": "node --test sample-target/test/order-utils.test.mjs",
-    "test": "node --test test/rank.test.mjs test/report.test.mjs test/checkpoint.test.mjs"
+    "test": "node --test test/rank.test.mjs test/report.test.mjs test/checkpoint.test.mjs test/omega-agent.test.mjs"
   },
   "dependencies": {
     "@future-agi/omega": "^1.12.0"

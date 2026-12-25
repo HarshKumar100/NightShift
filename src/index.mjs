@@ -233,9 +233,7 @@ async function runPass({ config, state, runDir, resumed, out }) {
     },
   });
 
-  out(`Agents:   ${agents.mode === 'omega' ? 'Omega' : 'plain-JS crew'} (Omega ${
-    agents.probe.available ? `v${agents.probe.version} available` : `unavailable: ${agents.probe.error}`
-  })`);
+  out(`Agents:   ${agents.headline()}`);
   out('');
 
   const fetched = await agents.scout({
@@ -473,6 +471,7 @@ async function runPass({ config, state, runDir, resumed, out }) {
 
   out('');
   out('=== Run summary ===');
+  out(`Agents ran: ${agents.summaryLine()}`);
   out(`Stop reason:  ${state.stopReason}`);
   out(`Fixed:        ${state.counters.fixed}`);
   out(`Failed:       ${state.counters.failed}`);
