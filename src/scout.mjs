@@ -161,12 +161,22 @@ export async function fetchIssues(config) {
 export function applyScopeFilters(issues, config) {
   const accepted = [];
   const rejected = [];
-  const { allowedSeverities, issueTypes, severityFloor } = config.filters;
+  const { allowedSeverities, issueTypes, severityFloor, excludedRules = [] } = config.filters;
   const floor = severityRank(severityFloor);
 
   for (const issue of issues) {
     const reject = (code, reason) => rejected.push({ issue, code, reason });
 
+    const ruleExcluded = excludedRules.some(
+      (rule) => String(rule).toUpperCase() === String(issue.rule).toUpperCase(),
+    );
+    if (ruleExcluded) {
+      reject(
+        'excluded-rule',
+        `rule excluded by policy (${issue.rule}); regex rewrite can change behaviour; needs manual review`,
+      );
+      continue;
+    }
     if (EXCLUDED_PATH_PREFIXES.some((prefix) => issue.file.startsWith(prefix))) {
       reject('excluded-path', `file path starts with an excluded prefix (${EXCLUDED_PATH_PREFIXES.join(', ')})`);
       continue;

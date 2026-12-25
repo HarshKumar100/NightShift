@@ -6,6 +6,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { rankIssues, parseEffort, UNKNOWN_EFFORT_MINUTES, rankReason } from '../src/rank.mjs';
+import { applyScopeFilters } from '../src/scout.mjs';
+import { loadConfig } from '../src/config.mjs';
 
 function issue(overrides) {
   return {
@@ -86,4 +88,81 @@ test('rankReason names the severity and the effort', () => {
   assert.match(reason, /rank #1/);
   assert.match(reason, /MAJOR/);
   assert.match(reason, /12min/);
+});
+
+test('excluded rule is skipped with a manual-review reason', () => {
+  const config = loadConfig({
+    demo: true,
+    cwd: process.cwd(),
+    env: {
+      DEMO_MODE: 'true',
+      EXCLUDED_RULES: 'javascript:S8786',
+      ALLOWED_SEVERITIES: 'MINOR,MAJOR',
+      ISSUE_TYPES: 'BUG,CODE_SMELL,VULNERABILITY',
+    },
+  });
+  const result = applyScopeFilters([
+    {
+      key: 'excluded',
+      rule: 'javascript:S8786',
+      severity: 'MAJOR',
+      type: 'CODE_SMELL',
+      file: 'src/index.mjs',
+    },
+  ], config);
+  assert.equal(result.accepted.length, 0);
+  assert.equal(result.rejected.length, 1);
+  assert.equal(result.rejected[0].code, 'excluded-rule');
+  assert.match(result.rejected[0].reason, /rule excluded by policy/);
+  assert.match(result.rejected[0].reason, /regex rewrite can change behaviour/);
+  assert.match(result.rejected[0].reason, /needs manual review/);
+});
+
+test('non-excluded MAJOR issue is still accepted', () => {
+  const config = loadConfig({
+    demo: true,
+    cwd: process.cwd(),
+    env: {
+      DEMO_MODE: 'true',
+      EXCLUDED_RULES: 'javascript:S8786',
+      ALLOWED_SEVERITIES: 'MINOR,MAJOR',
+      ISSUE_TYPES: 'BUG,CODE_SMELL,VULNERABILITY',
+    },
+  });
+  const result = applyScopeFilters([
+    {
+      key: 'allowed',
+      rule: 'javascript:S3504',
+      severity: 'MAJOR',
+      type: 'CODE_SMELL',
+      file: 'src/index.mjs',
+    },
+  ], config);
+  assert.equal(result.accepted.length, 1);
+  assert.equal(result.rejected.length, 0);
+});
+
+test('empty EXCLUDED_RULES excludes nothing', () => {
+  const config = loadConfig({
+    demo: true,
+    cwd: process.cwd(),
+    env: {
+      DEMO_MODE: 'true',
+      EXCLUDED_RULES: '',
+      ALLOWED_SEVERITIES: 'MINOR,MAJOR',
+      ISSUE_TYPES: 'BUG,CODE_SMELL,VULNERABILITY',
+    },
+  });
+  assert.deepEqual(config.filters.excludedRules, []);
+  const result = applyScopeFilters([
+    {
+      key: 'allowed',
+      rule: 'javascript:S8786',
+      severity: 'MAJOR',
+      type: 'CODE_SMELL',
+      file: 'src/index.mjs',
+    },
+  ], config);
+  assert.equal(result.accepted.length, 1);
+  assert.equal(result.rejected.length, 0);
 });

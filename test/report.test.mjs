@@ -76,15 +76,55 @@ test('buildReport tolerates a nearly empty state', () => {
   assert.ok(report.recommendation.length > 0);
 });
 
-test('renderMarkdown shows fixed, failed and skipped sections, with reasons', () => {
+test('renderMarkdown shows fixed, failed and separated skipped sections, with reasons', () => {
   const markdown = renderMarkdown(buildReport(sampleState()));
   assert.match(markdown, /# Tech Debt Night Crew/);
   assert.match(markdown, /## Fixed/);
   assert.match(markdown, /## Failed or reverted \(with reasons\)/);
-  assert.match(markdown, /## Skipped \(with reasons\)/);
+  assert.match(markdown, /## Skipped by excluded-rule policy/);
+  assert.match(markdown, /## Skipped by budget/);
+  assert.match(markdown, /## Other skipped \(with reasons\)/);
   assert.match(markdown, /test-run-1/);
   assert.match(markdown, /the customer test command exited 1/);
   assert.match(markdown, /BLOCKER is outside ALLOWED_SEVERITIES/);
+});
+
+test('report separates excluded-rule skips from budget-waiting skips', () => {
+ const state = sampleState();
+ state.order = ['E', 'BUDGET'];
+ state.issues = {
+   E: {
+     key: 'E',
+     rule: 'javascript:S8786',
+     severity: 'MAJOR',
+     file: 'src/index.mjs',
+     line: 489,
+     status: 'skipped',
+     code: 'excluded-rule',
+     reason: 'rule excluded by policy (javascript:S8786); regex rewrite can change behaviour; needs manual review',
+     retryable: false,
+   },
+   BUDGET: {
+     key: 'BUDGET',
+     rule: 'javascript:S3504',
+     severity: 'MAJOR',
+     file: 'src/index.mjs',
+     line: 20,
+     status: 'skipped',
+     code: 'budget',
+     reason: 'the fix budget of 3 was reached',
+     retryable: true,
+   },
+ };
+ const report = buildReport(state);
+ assert.equal(report.excluded.length, 1);
+ assert.equal(report.budgetWaiting.length, 1);
+ assert.equal(report.otherSkipped.length, 0);
+ const markdown = renderMarkdown(report);
+ assert.match(markdown, /## Skipped by excluded-rule policy/);
+ assert.match(markdown, /regex rewrite can change behaviour/);
+ assert.match(markdown, /## Skipped by budget/);
+ assert.match(markdown, /fix budget/);
 });
 
 test('renderHtml is self-contained, safe, and escapes issue text', () => {

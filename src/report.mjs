@@ -94,6 +94,15 @@ export function recommend(state) {
           'When you are ready, raise ALLOWED_SEVERITIES (and set ALLOW_UNSAFE_SEVERITIES=true) to include them.',
       );
     }
+    const excluded = (state.order || [])
+      .map((key) => state.issues[key])
+      .filter((issue) => issue && issue.status === 'skipped' && issue.code === 'excluded-rule');
+    if (excluded.length > 0) {
+      reasons.push(
+        `${excluded.length} issue(s) were skipped by EXCLUDED_RULES and require manual review; ` +
+          'regex rewrites can change matching behaviour even when tests pass.',
+      );
+    }
   }
   if ((counters.fixed || 0) > 0 && (counters.failed || 0) === 0) {
     reasons.push('No fix was reverted this run: the customer test suite passed after every change.');
@@ -119,6 +128,9 @@ export function buildReport(state, options = {}) {
   const fixed = issues.filter((issue) => issue.status === 'fixed');
   const failed = issues.filter((issue) => issue.status === 'failed' || issue.status === 'blocked');
   const skipped = issues.filter((issue) => issue.status === 'skipped');
+  const excluded = skipped.filter((issue) => issue.code === 'excluded-rule');
+  const budgetWaiting = skipped.filter((issue) => issue.code === 'budget');
+  const otherSkipped = skipped.filter((issue) => issue.code !== 'excluded-rule' && issue.code !== 'budget');
   const pending = issues.filter((issue) => issue.status === 'pending');
 
   const startedAt = state.startedAt ? Date.parse(state.startedAt) : null;
@@ -148,6 +160,7 @@ export function buildReport(state, options = {}) {
       severityFloor: config.filters?.severityFloor || '(unset)',
       allowedSeverities: config.filters?.allowedSeverities || [],
       issueTypes: config.filters?.issueTypes || [],
+      excludedRules: config.filters?.excludedRules || [],
       verifyCommand: config.verify?.command || '(unset)',
       models: `${models.primary || '(unset)'} (fallback ${models.fallback || '(unset)'})`,
     },
@@ -162,6 +175,9 @@ export function buildReport(state, options = {}) {
     fixed,
     failed,
     skipped,
+    excluded,
+    budgetWaiting,
+    otherSkipped,
     pending,
     issues,
     audit: {
@@ -218,9 +234,19 @@ export function renderMarkdown(report) {
   lines.push(mdTable(ISSUE_HEADERS, report.failed.map(issueRow)));
   lines.push('');
 
-  lines.push('## Skipped (with reasons)');
+  lines.push('## Skipped by excluded-rule policy');
   lines.push('');
-  lines.push(mdTable(ISSUE_HEADERS, report.skipped.map(issueRow)));
+  lines.push(mdTable(ISSUE_HEADERS, report.excluded.map(issueRow)));
+  lines.push('');
+
+  lines.push('## Skipped by budget');
+  lines.push('');
+  lines.push(mdTable(ISSUE_HEADERS, report.budgetWaiting.map(issueRow)));
+  lines.push('');
+
+  lines.push('## Other skipped (with reasons)');
+  lines.push('');
+  lines.push(mdTable(ISSUE_HEADERS, report.otherSkipped.map(issueRow)));
   lines.push('');
 
   if (report.pending.length > 0) {
@@ -237,6 +263,7 @@ export function renderMarkdown(report) {
   lines.push(`- Severity floor: ${report.repo.severityFloor}`);
   lines.push(`- Allowed severities: ${report.repo.allowedSeverities.join(', ') || '—'}`);
   lines.push(`- Issue types: ${report.repo.issueTypes.join(', ') || '—'}`);
+  lines.push(`- Excluded rules: ${report.repo.excludedRules.join(', ') || '—'}`);
   lines.push(`- Models: ${report.repo.models}`);
   lines.push(`- Omega: ${report.omega ? (report.omega.available ? `available (v${report.omega.version})` : `unavailable (${report.omega.error})`) : 'not probed'}`);
   lines.push(`- Audit log: \`${report.audit.file}\` (${report.audit.records} records)`);
@@ -334,6 +361,7 @@ code { background: #f1f3f5; padding: .1rem .35rem; border-radius: 4px; }
   <div><strong>SonarQube:</strong> ${escapeHtml(report.repo.sonarUrl)}</div>
   <div><strong>Verify command:</strong> <code>${escapeHtml(report.repo.verifyCommand)}</code></div>
   <div><strong>Allowed severities:</strong> ${escapeHtml(report.repo.allowedSeverities.join(', ') || '—')}</div>
+  <div><strong>Excluded rules:</strong> ${escapeHtml(report.repo.excludedRules.join(', ') || '—')}</div>
   <div><strong>Omega:</strong> ${escapeHtml(
     report.omega ? (report.omega.available ? `available (v${report.omega.version})` : `unavailable (${report.omega.error})`) : 'not probed',
   )}</div>
@@ -355,8 +383,14 @@ ${htmlTable(ISSUE_HEADERS, rows(report.fixed))}
 <h2>Failed or reverted (with reasons)</h2>
 ${htmlTable(ISSUE_HEADERS, rows(report.failed))}
 
-<h2>Skipped (with reasons)</h2>
-${htmlTable(ISSUE_HEADERS, rows(report.skipped))}
+<h2>Skipped by excluded-rule policy</h2>
+${htmlTable(ISSUE_HEADERS, rows(report.excluded))}
+
+<h2>Skipped by budget</h2>
+${htmlTable(ISSUE_HEADERS, rows(report.budgetWaiting))}
+
+<h2>Other skipped (with reasons)</h2>
+${htmlTable(ISSUE_HEADERS, rows(report.otherSkipped))}
 
 ${report.pending.length > 0 ? `<h2>Still pending</h2>\n${htmlTable(ISSUE_HEADERS, rows(report.pending))}` : ''}
 

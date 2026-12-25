@@ -155,9 +155,10 @@ async function dryRunPass({ config, out }) {
   out('');
   out('Would attempt, highest severity then cheapest first, up to the fix budget:');
   let planned = 0;
+  const budgetWaiting = [];
   for (const issue of ranked) {
     if (planned >= config.budgets.maxFixesPerRun) {
-      out(`  [budget]     ${issueLabel(issue)}  (would wait for a later run)`);
+      budgetWaiting.push(issue);
       continue;
     }
     const plan = await fixIssue({ root: config.cwd, issue, config });
@@ -173,9 +174,21 @@ async function dryRunPass({ config, out }) {
   }
 
   out('');
-  out('Would skip, outside the trust guardrails:');
-  for (const { issue, code, reason } of rejected) {
+  out('Would skip — excluded by rule policy:');
+  for (const { issue, code, reason } of rejected.filter((entry) => entry.code === 'excluded-rule')) {
     out(`  [${code}] ${issueLabel(issue)}  — ${reason}`);
+  }
+
+  out('');
+  out('Would skip — outside trust guardrails:');
+  for (const { issue, code, reason } of rejected.filter((entry) => entry.code !== 'excluded-rule')) {
+    out(`  [${code}] ${issueLabel(issue)}  — ${reason}`);
+  }
+
+  out('');
+  out('Would wait — fix budget:');
+  for (const issue of budgetWaiting) {
+    out(`  [budget] ${issueLabel(issue)}  — would wait for a later run`);
   }
 
   const afterHash = hashWorkspace(config.cwd, { excludes: WORKSPACE_EXCLUDES });

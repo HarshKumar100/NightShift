@@ -39,12 +39,14 @@ export const UNTRUSTED_SEVERITIES = Object.freeze(['CRITICAL', 'BLOCKER']);
 
 export const DEFAULT_ALLOWED_SEVERITIES = Object.freeze(['MINOR', 'MAJOR']);
 export const DEFAULT_ISSUE_TYPES = Object.freeze(['BUG', 'CODE_SMELL', 'VULNERABILITY']);
+export const DEFAULT_EXCLUDED_RULES = Object.freeze(['javascript:S8786']);
 
 /** Safe first-run defaults: small, slow, dry-run friendly. */
 export const SAFE_DEFAULTS = Object.freeze({
   severityFloor: 'MINOR',
   allowedSeverities: DEFAULT_ALLOWED_SEVERITIES,
   issueTypes: DEFAULT_ISSUE_TYPES,
+  excludedRules: DEFAULT_EXCLUDED_RULES,
   allowUnsafeSeverities: false,
   maxFixesPerRun: 3,
   maxMinutesPerRun: 20,
@@ -133,6 +135,17 @@ function readList(env, key, fallback) {
   return items.length > 0 ? items : [...fallback];
 }
 
+function readRuleList(env, key, fallback) {
+  const value = env[key];
+  if (value === undefined || value === null) return [...fallback];
+  const raw = String(value).trim();
+  if (raw === '') return [];
+  return raw
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item !== '');
+}
+
 export function severityRank(severity) {
   return SEVERITY_ORDER[String(severity || '').toUpperCase()] ?? 0;
 }
@@ -167,6 +180,7 @@ export function loadConfig(options = {}) {
   const severityFloor = readString(env, 'SEVERITY_FLOOR', SAFE_DEFAULTS.severityFloor).toUpperCase();
   const allowedSeverities = readList(env, 'ALLOWED_SEVERITIES', SAFE_DEFAULTS.allowedSeverities);
   const issueTypes = readList(env, 'ISSUE_TYPES', SAFE_DEFAULTS.issueTypes);
+  const excludedRules = readRuleList(env, 'EXCLUDED_RULES', SAFE_DEFAULTS.excludedRules);
   const allowUnsafeSeverities = readBool(
     env,
     'ALLOW_UNSAFE_SEVERITIES',
@@ -194,6 +208,7 @@ export function loadConfig(options = {}) {
       severityFloor,
       allowedSeverities,
       issueTypes,
+      excludedRules,
       allowUnsafeSeverities,
     },
     budgets: {
