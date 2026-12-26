@@ -1,4 +1,4 @@
-# Tech Debt Night Crew
+# NightShift Agent
 
 An overnight agent that clears SonarQube tech debt in a repository without an
 engineer watching it, and leaves a morning report you can audit.
