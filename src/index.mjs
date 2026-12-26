@@ -499,7 +499,9 @@ async function runPass({ config, state, runDir, resumed, out }) {
   return config.strict && state.counters.failed > 0 ? 1 : 0;
 }
 
-export async function main(argv, io = { out: (line) => console.log(line) }) {
+const DEFAULT_IO = { out: (line) => console.log(line) };
+
+export async function main(argv, io = DEFAULT_IO) {
   const options = parseArgs(argv);
   const out = io.out;
   if (options.help) {
