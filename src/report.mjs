@@ -11,6 +11,7 @@ import { AUDIT_FILE } from './audit.mjs';
 
 export const REPORT_MARKDOWN = 'report.md';
 export const REPORT_HTML = 'report.html';
+export const ROOT_REPORT_MARKDOWN = 'Report.md';
 
 function escapeHtml(value) {
   return String(value ?? '')
@@ -132,6 +133,7 @@ export function buildReport(state, options = {}) {
   const budgetWaiting = skipped.filter((issue) => issue.code === 'budget');
   const otherSkipped = skipped.filter((issue) => issue.code !== 'excluded-rule' && issue.code !== 'budget');
   const pending = issues.filter((issue) => issue.status === 'pending');
+  const interrupted = issues.filter((issue) => issue.status === 'interrupted');
 
   const startedAt = state.startedAt ? Date.parse(state.startedAt) : null;
   const finishedAt = state.finishedAt ? Date.parse(state.finishedAt) : null;
@@ -142,11 +144,18 @@ export function buildReport(state, options = {}) {
   const counters = state.counters || {};
   const config = state.config || {};
   const models = config.models || {};
+  const runId = state.runId || '(unknown)';
+  const isInterrupted =
+    state.status === 'interrupted' ||
+    state.stopReason === 'interrupted' ||
+    (state.status === 'running' && !state.finishedAt);
 
   return {
-    runId: state.runId || '(unknown)',
+    runId,
+    runRelDir: options.runRelDir || `runs/${runId}`,
     status: state.status || 'unknown',
     stopReason: state.stopReason || null,
+    isInterrupted,
     startedAt: state.startedAt || null,
     finishedAt: state.finishedAt || null,
     durationSeconds,
@@ -179,6 +188,7 @@ export function buildReport(state, options = {}) {
     budgetWaiting,
     otherSkipped,
     pending,
+    interrupted,
     issues,
     audit: {
       file: AUDIT_FILE,
@@ -414,4 +424,237 @@ export function writeReport(runDir, report) {
   fs.writeFileSync(markdownPath, renderMarkdown(report), 'utf8');
   fs.writeFileSync(htmlPath, renderHtml(report), 'utf8');
   return { markdownPath, htmlPath };
+}
+
+function classifySkippedCode(detail) {
+  const text = String(detail || '');
+  if (text.includes('excluded by policy')) return 'excluded-rule';
+  if (text.includes('ALLOWED_SEVERITIES') || text.includes('SEVERITY_FLOOR') || text.includes('ISSUE_TYPES')) {
+    return 'severity-not-allowed';
+  }
+  if (text.includes('budget')) return 'budget';
+  return 'skipped';
+}
+
+function extractRuleFromDetail(detail) {
+  const match = /\(([a-zA-Z0-9_-]+:[a-zA-Z0-9_-]+)\)/.exec(String(detail || ''));
+  return match ? match[1] : null;
+}
+
+/**
+ * Reconstruct a minimal run state from an audit.jsonl record stream when no
+ * checkpoint.json was written (for example, when the machine shut down mid-run).
+ *
+ * @param {string} runDir
+ * @param {Array<object>} auditRecords
+ */
+export function stateFromAudit(runDir, auditRecords = []) {
+  const records = Array.isArray(auditRecords) ? auditRecords : [];
+  const first = records.find((r) => r && r.ts) || {};
+  const last = [...records].reverse().find((r) => r && r.ts) || first;
+  const runId = records.find((r) => r && r.runId)?.runId || path.basename(runDir);
+
+  let demo = false;
+  let verifyCommand = '(unset)';
+  let fetched = 0;
+  let inScope = 0;
+  let sawReportWritten = false;
+  let stopReason = 'interrupted';
+
+  const order = [];
+  const issues = {};
+
+  const ensureIssue = (key, file) => {
+    if (!issues[key]) {
+      order.push(key);
+      issues[key] = { key, file: file || '(unknown)', rule: null, severity: null, line: null, status: 'pending' };
+    } else if (file && (!issues[key].file || issues[key].file === '(unknown)')) {
+      issues[key].file = file;
+    }
+    return issues[key];
+  };
+
+  for (const record of records) {
+    if (!record || typeof record !== 'object') continue;
+    const detail = String(record.detail || '');
+
+    if (record.action === 'run.start') {
+      const demoMatch = /\bdemo=(true|false)\b/.exec(detail);
+      if (demoMatch) demo = demoMatch[1] === 'true';
+      const verifyMatch = /\bverified-with="([^"]*)"/.exec(detail);
+      if (verifyMatch) verifyCommand = verifyMatch[1];
+    } else if (record.action === 'scout.done') {
+      const fetchedMatch = /\bfetched=(\d+)\b/.exec(detail);
+      if (fetchedMatch) fetched = Number(fetchedMatch[1]);
+      const inScopeMatch = /\binScope=(\d+)\b/.exec(detail);
+      if (inScopeMatch) inScope = Number(inScopeMatch[1]);
+    } else if (record.action === 'run.budget') {
+      stopReason = detail.includes('time budget') ? 'time' : 'budget';
+    } else if (record.action === 'report.written') {
+      sawReportWritten = true;
+    } else if (record.action === 'issue.skipped' && record.issueKey) {
+      const entry = ensureIssue(record.issueKey, record.file);
+      entry.status = 'skipped';
+      entry.code = classifySkippedCode(detail);
+      entry.rule = entry.rule || extractRuleFromDetail(detail);
+      entry.reason = detail || 'skipped';
+    } else if (record.action === 'issue.attempt' && record.issueKey) {
+      const entry = ensureIssue(record.issueKey, record.file);
+      entry.status = 'interrupted';
+      entry.reason = 'run was interrupted before this fix finished';
+      entry.attempted = true;
+      const sevMatch = /\bseverity\s+([A-Z]+)\b/.exec(detail);
+      if (sevMatch) entry.severity = sevMatch[1];
+    } else if (record.action === 'issue.fixed' && record.issueKey) {
+      const entry = ensureIssue(record.issueKey, record.file);
+      entry.status = 'fixed';
+      entry.verified = true;
+      entry.reason = null;
+      entry.durationMs = record.durationMs;
+      entry.summary = detail.replace(/^verified by "[^"]*";\s*/i, '').trim() || 'fixed and verified';
+    } else if (record.action === 'issue.failed' && record.issueKey) {
+      const entry = ensureIssue(record.issueKey, record.file);
+      entry.status = 'failed';
+      entry.verified = false;
+      entry.durationMs = record.durationMs;
+      entry.reason = detail || 'fix failed';
+    } else if (record.action === 'issue.blocked' && record.issueKey) {
+      const entry = ensureIssue(record.issueKey, record.file);
+      entry.status = 'blocked';
+      entry.durationMs = record.durationMs;
+      entry.reason = detail || 'fix blocked by guardrails';
+    } else if (record.action === 'issue.reverted' && record.issueKey) {
+      const entry = ensureIssue(record.issueKey, record.file);
+      entry.reverted = true;
+    }
+  }
+
+  const allIssues = order.map((key) => issues[key]);
+  const fixedCount = allIssues.filter((i) => i.status === 'fixed').length;
+  const failedCount = allIssues.filter((i) => i.status === 'failed' || i.status === 'blocked').length;
+  const skippedCount = allIssues.filter((i) => i.status === 'skipped').length;
+  const revertedCount = allIssues.filter((i) => i.reverted).length;
+
+  return {
+    schemaVersion: 1,
+    runId,
+    status: sawReportWritten ? (stopReason === 'interrupted' ? 'completed' : 'stopped') : 'interrupted',
+    stopReason: sawReportWritten ? (stopReason === 'interrupted' ? 'completed' : stopReason) : 'interrupted',
+    startedAt: first.ts || null,
+    finishedAt: last.ts || null,
+    budget: { maxFixesPerRun: 0, maxMinutesPerRun: 0, maxFilesPerFix: 1, fixesUsed: fixedCount, minutesUsed: 0 },
+    counters: {
+      fetched: fetched || allIssues.length,
+      inScope,
+      planned: inScope,
+      attempted: allIssues.filter((i) => i.attempted || i.status === 'fixed' || i.status === 'failed').length,
+      fixed: fixedCount,
+      failed: failedCount,
+      blocked: allIssues.filter((i) => i.status === 'blocked').length,
+      skipped: skippedCount,
+      reverted: revertedCount,
+    },
+    order,
+    issues,
+    config: {
+      demo,
+      dryRun: false,
+      sonar: {},
+      filters: { severityFloor: '(unknown)', allowedSeverities: [], issueTypes: [] },
+      verify: { command: verifyCommand },
+      models: {},
+    },
+    notes: [],
+  };
+}
+
+function formatReportDate(report) {
+  const iso = report.startedAt || report.generatedAt || '';
+  return iso ? iso.slice(0, 10) : 'unknown date';
+}
+
+function formatRunOutcome(report) {
+  if (report.isInterrupted) return 'interrupted';
+  if (report.status === 'completed' || report.stopReason === 'completed') return 'finished';
+  if (report.stopReason) return `stopped (${report.stopReason})`;
+  return report.status || 'finished';
+}
+
+/** Render the concise, plain-language morning Report.md for the project root. */
+export function renderRootMarkdown(report) {
+  const lines = [];
+  const modeLabel = `${report.demo ? 'demo' : 'live'}${report.dryRun ? ' dry-run' : ''} mode`;
+  const durationLabel = report.durationSeconds === null ? 'unknown duration' : seconds(report.durationSeconds);
+
+  lines.push('# NightShift Morning Report');
+  lines.push('');
+  lines.push(`${formatReportDate(report)} · ${modeLabel} · ran ${durationLabel} · ${formatRunOutcome(report)}`);
+  lines.push('');
+
+  lines.push('## What happened');
+  lines.push('');
+  const fetched = report.counters.fetched ?? 0;
+  const inScope = report.counters.inScope ?? 0;
+  const fixedCount = report.fixed.length;
+  const skippedCount = report.skipped.length;
+  const failedCount = report.failed.length;
+  const interruptedCount = report.interrupted?.length ?? 0;
+
+  lines.push(`- Checked ${fetched} issue${fetched === 1 ? '' : 's'} (${inScope} in scope).`);
+  lines.push(`- Fixed ${fixedCount} issue${fixedCount === 1 ? '' : 's'}${failedCount > 0 ? ` (${failedCount} failed verification and were reverted)` : ''}.`);
+  lines.push(`- Skipped ${skippedCount} issue${skippedCount === 1 ? '' : 's'} that need manual review or sit outside guardrails.`);
+  if (report.isInterrupted) {
+    const target = interruptedCount > 0
+      ? report.interrupted.map((i) => `\`${i.file}\``).join(', ')
+      : 'before finishing';
+    lines.push(`- Run was interrupted mid-way (last working on ${target}).`);
+  }
+  lines.push('');
+
+  lines.push('## Fixed for you');
+  lines.push('');
+  if (report.fixed.length === 0) {
+    lines.push('No issues were fixed this run.');
+  } else {
+    for (const issue of report.fixed) {
+      const what = issue.summary || issue.message || 'fixed and verified';
+      lines.push(`- \`${issue.file}\` — ${what}`);
+    }
+  }
+  lines.push('');
+
+  lines.push('## Needs you');
+  lines.push('');
+  const needsHuman = [...report.failed, ...report.skipped, ...(report.interrupted || [])];
+  if (needsHuman.length === 0) {
+    lines.push('Nothing needs your attention — everything in scope was handled.');
+  } else {
+    for (const issue of needsHuman) {
+      const ruleTag = issue.rule ? ` (\`${issue.rule}\`)` : '';
+      const loc = issue.line ? `${issue.file}:${issue.line}` : issue.file;
+      const reason = issue.reason || issue.message || 'needs manual review';
+      lines.push(`- \`${loc}\`${ruleTag} — ${reason}`);
+    }
+  }
+  lines.push('');
+
+  lines.push('## What to do now');
+  lines.push('');
+  lines.push('1. Review any changes with `git diff`.');
+  lines.push('2. Run `npm test` to verify everything passes.');
+  lines.push('3. Commit and push if you are happy with the changes.');
+  lines.push('');
+
+  lines.push('---');
+  const fullReportNote = report.isInterrupted ? `${report.runRelDir}/report.md (not written — run interrupted)` : `${report.runRelDir}/report.md`;
+  lines.push(`Full report: \`${fullReportNote}\` · Audit log: \`${report.runRelDir}/${report.audit.file}\``);
+  lines.push('');
+  return lines.join('\n');
+}
+
+/** Write (and overwrite) Report.md in the project root. */
+export function writeRootReport(rootDir, report) {
+  const rootReportPath = path.join(rootDir, ROOT_REPORT_MARKDOWN);
+  fs.writeFileSync(rootReportPath, renderRootMarkdown(report), 'utf8');
+  return rootReportPath;
 }

@@ -17,7 +17,7 @@ import { pathToFileURL } from 'node:url';
 import { loadConfig, ConfigError, secretsOf } from './config.mjs';
 import { fetchIssues, applyScopeFilters, dedupeIssues, ScoutError } from './scout.mjs';
 import { rankIssues, rankReason } from './rank.mjs';
-import { AuditLog, readAudit } from './audit.mjs';
+import { AuditLog, AUDIT_FILE, readAudit } from './audit.mjs';
 import {
   CHECKPOINT_FILE,
   CheckpointError,
@@ -41,7 +41,7 @@ import {
   WORKSPACE_EXCLUDES,
 } from './verifier.mjs';
 import { createOmegaAgents } from './omega-agent.mjs';
-import { buildReport, writeReport } from './report.mjs';
+import { buildReport, stateFromAudit, writeReport, writeRootReport } from './report.mjs';
 
 export class UsageError extends Error {
   constructor(message) {
@@ -53,7 +53,7 @@ export class UsageError extends Error {
 const HELP = `Tech Debt Night Crew — overnight SonarQube tech-debt fixing agent
 
 Usage:
-  node src/index.mjs [--demo] [--dry-run] [--resume <runDir>]
+  node src/index.mjs [--demo] [--dry-run] [--resume <runDir>] [--report <runId>]
 
 Flags:
   --demo            Use the bundled sample-target issues, never call SonarQube.
@@ -62,13 +62,15 @@ Flags:
   --resume <dir>    Continue a previous run from its checkpoint directory. Pass
                     the run folder (the one holding checkpoint.json), or the
                     runs/ folder to pick its most recent run.
+  --report <id>     Regenerate root Report.md from an existing run (checkpoint
+                    or audit.jsonl when interrupted) and exit.
   -h, --help        Show this help.
 
 Configuration comes from the environment or a .env file. See .env.example.
 `;
 
 export function parseArgs(argv) {
-  const options = { demo: false, dryRun: false, resume: null, help: false };
+  const options = { demo: false, dryRun: false, resume: null, report: null, help: false };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--demo') options.demo = true;
@@ -83,6 +85,16 @@ export function parseArgs(argv) {
     } else if (arg.startsWith('--resume=')) {
       options.resume = arg.slice('--resume='.length);
       if (options.resume === '') throw new UsageError('--resume needs a directory');
+    } else if (arg === '--report') {
+      const value = argv[index + 1];
+      if (value === undefined || value.startsWith('--')) {
+        throw new UsageError('--report needs a run id or directory, for example --report 20261226-030337-a7cc');
+      }
+      options.report = value;
+      index += 1;
+    } else if (arg.startsWith('--report=')) {
+      options.report = arg.slice('--report='.length);
+      if (options.report === '') throw new UsageError('--report needs a run id or directory');
     } else if (arg === '--help' || arg === '-h') options.help = true;
     else if (arg.startsWith('--')) throw new UsageError(`unknown flag "${arg}"`);
     else throw new UsageError(`unexpected argument "${arg}"`);
@@ -220,7 +232,31 @@ function detectAttemptChanges(root, issue, snapshot, statusBefore) {
 async function runPass({ config, state, runDir, resumed, out }) {
   const audit = new AuditLog(runDir, { runId: state.runId, secrets: secretsOf(config) });
   const wallStart = Date.now();
+  let agents = null;
+  let rootReportWritten = false;
 
+  const writeInterruptedRootReport = () => {
+    if (rootReportWritten) return;
+    rootReportWritten = true;
+    if (state.status === 'running') {
+      state.status = 'interrupted';
+      state.stopReason = state.stopReason || 'interrupted';
+    }
+    if (!state.finishedAt) state.finishedAt = new Date().toISOString();
+    const auditRecords = readAudit(audit.file);
+    const runRelDir = path.relative(config.cwd, runDir).split(path.sep).join('/') || `runs/${state.runId}`;
+    const report = buildReport(state, { auditRecords, agents, runRelDir, generatedAt: new Date().toISOString() });
+    writeRootReport(config.cwd, report);
+  };
+
+  const onSignal = () => {
+    writeInterruptedRootReport();
+    process.exitCode = 130;
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
+
+  try {
   out(`Run:      ${state.runId}${resumed ? ' (resumed)' : ''}`);
   out(`Run dir:  ${runDir}`);
   out(`Mode:     ${config.demo ? 'demo' : 'live'}${config.dryRun ? ' / dry-run' : ''}`);
@@ -234,7 +270,7 @@ async function runPass({ config, state, runDir, resumed, out }) {
     detail: `demo=${config.demo} resume=${resumed} verified-with="${config.verify.command}"`,
   });
 
-  const agents = await createOmegaAgents({
+  agents = await createOmegaAgents({
     config,
     audit,
     local: {
@@ -478,8 +514,11 @@ async function runPass({ config, state, runDir, resumed, out }) {
   saveCheckpoint(runDir, state);
 
   const auditRecords = readAudit(audit.file);
-  const report = buildReport(state, { auditRecords, agents, generatedAt: new Date().toISOString() });
+  const runRelDir = path.relative(config.cwd, runDir).split(path.sep).join('/') || `runs/${state.runId}`;
+  const report = buildReport(state, { auditRecords, agents, runRelDir, generatedAt: new Date().toISOString() });
   const { markdownPath, htmlPath } = writeReport(runDir, report);
+  const rootReportPath = writeRootReport(config.cwd, report);
+  rootReportWritten = true;
   audit.append({ action: 'report.written', result: 'ok', detail: `wrote ${path.basename(markdownPath)} and ${path.basename(htmlPath)}` });
 
   out('');
@@ -491,12 +530,53 @@ async function runPass({ config, state, runDir, resumed, out }) {
   out(`Skipped:      ${state.counters.skipped}`);
   out(`Pending:      ${report.pending.length}`);
   out(`Budget used:  ${state.budget.fixesUsed}/${config.budgets.maxFixesPerRun} fixes, ${state.budget.minutesUsed} minutes`);
+  out(`Report:       ${rootReportPath}`);
   out(`Report:       ${markdownPath}`);
   out(`Report:       ${htmlPath}`);
   out(`Checkpoint:   ${path.join(runDir, CHECKPOINT_FILE)}`);
   out(`Audit log:    ${audit.file} (${auditRecords.length} records)`);
 
   return config.strict && state.counters.failed > 0 ? 1 : 0;
+  } finally {
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+    if (!rootReportWritten) {
+      writeInterruptedRootReport();
+    }
+  }
+}
+
+function resolveReportDir(input, runsRoot) {
+  const direct = path.resolve(input);
+  if (fs.existsSync(path.join(direct, CHECKPOINT_FILE)) || fs.existsSync(path.join(direct, AUDIT_FILE))) {
+    return direct;
+  }
+  const underRuns = path.join(runsRoot, input);
+  if (fs.existsSync(path.join(underRuns, CHECKPOINT_FILE)) || fs.existsSync(path.join(underRuns, AUDIT_FILE))) {
+    return underRuns;
+  }
+  throw new CheckpointError(
+    `No ${CHECKPOINT_FILE} or ${AUDIT_FILE} found for "${input}". Pass a run id or run folder under ${runsRoot}.`,
+  );
+}
+
+export function generateReportForRun(input, { cwd = process.cwd(), runsDir = path.resolve(cwd, 'runs'), out = DEFAULT_IO.out } = {}) {
+  const runDir = resolveReportDir(input, runsDir);
+  const auditRecords = readAudit(path.join(runDir, AUDIT_FILE));
+  const hasCheckpoint = fs.existsSync(path.join(runDir, CHECKPOINT_FILE));
+  let state;
+  if (hasCheckpoint) {
+    state = loadCheckpoint(runDir);
+  } else if (auditRecords.length > 0) {
+    state = stateFromAudit(runDir, auditRecords);
+  } else {
+    throw new CheckpointError(`No ${CHECKPOINT_FILE} or ${AUDIT_FILE} records found in "${runDir}".`);
+  }
+  const runRelDir = path.relative(cwd, runDir).split(path.sep).join('/') || `runs/${state.runId}`;
+  const report = buildReport(state, { auditRecords, runRelDir, generatedAt: new Date().toISOString() });
+  const rootReportPath = writeRootReport(cwd, report);
+  out(`Report:       ${rootReportPath}`);
+  return 0;
 }
 
 const DEFAULT_IO = { out: (line) => console.log(line) };
@@ -507,6 +587,12 @@ export async function main(argv, io = DEFAULT_IO) {
   if (options.help) {
     out(HELP.trimEnd());
     return 0;
+  }
+
+  if (options.report) {
+    const cwd = process.cwd();
+    const runsDir = path.resolve(cwd, process.env.RUNS_DIR || 'runs');
+    return generateReportForRun(options.report, { cwd, runsDir, out });
   }
 
   const config = loadConfig({ demo: options.demo, dryRun: options.dryRun });

@@ -9,7 +9,19 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { buildReport, renderHtml, renderMarkdown, writeReport, REPORT_HTML, REPORT_MARKDOWN } from '../src/report.mjs';
+import {
+  buildReport,
+  renderHtml,
+  renderMarkdown,
+  renderRootMarkdown,
+  stateFromAudit,
+  writeReport,
+  writeRootReport,
+  REPORT_HTML,
+  REPORT_MARKDOWN,
+  ROOT_REPORT_MARKDOWN,
+} from '../src/report.mjs';
+import { generateReportForRun } from '../src/index.mjs';
 
 function sampleState() {
   return {
@@ -148,5 +160,117 @@ test('writeReport writes non-empty report.md and report.html', () => {
     assert.ok(fs.statSync(htmlPath).size > 0);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('writeRootReport writes and overwrites Report.md in project root', () => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nightcrew-root-report-'));
+  try {
+    const first = sampleState();
+    first.runId = 'run-first';
+    const path1 = writeRootReport(rootDir, buildReport(first));
+    assert.equal(path.basename(path1), ROOT_REPORT_MARKDOWN);
+    const content1 = fs.readFileSync(path1, 'utf8');
+    assert.match(content1, /# NightShift Morning Report/);
+    assert.match(content1, /runs\/run-first\/report\.md/);
+    assert.doesNotMatch(content1, /\| Issue \| Rule \|/);
+
+    const second = sampleState();
+    second.runId = 'run-second';
+    second.status = 'completed';
+    second.stopReason = 'completed';
+    const path2 = writeRootReport(rootDir, buildReport(second));
+    assert.equal(path2, path1);
+    const content2 = fs.readFileSync(path2, 'utf8');
+    assert.match(content2, /runs\/run-second\/report\.md/);
+    assert.doesNotMatch(content2, /run-first/);
+    assert.match(content2, /finished/);
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test('renderRootMarkdown lists skipped issues with reasons in Needs you and handles empty Needs you', () => {
+  const state = sampleState();
+  state.order = ['A', 'E', 'D'];
+  state.issues = {
+    A: { key: 'A', rule: 'javascript:S3504', severity: 'MAJOR', file: 'src/a.mjs', status: 'fixed', summary: 'replaced var with const' },
+    E: {
+      key: 'E',
+      rule: 'javascript:S8786',
+      severity: 'MAJOR',
+      file: 'src/rank.mjs',
+      status: 'skipped',
+      code: 'excluded-rule',
+      reason: 'rule excluded by policy (javascript:S8786); regex rewrite can change behaviour; needs manual review',
+    },
+    D: {
+      key: 'D',
+      rule: 'javascript:S2068',
+      severity: 'BLOCKER',
+      file: 'src/auth.mjs',
+      status: 'skipped',
+      code: 'severity-not-allowed',
+      reason: 'BLOCKER is outside ALLOWED_SEVERITIES',
+    },
+  };
+  const md = renderRootMarkdown(buildReport(state));
+  assert.match(md, /## What happened/);
+  assert.match(md, /## Fixed for you/);
+  assert.match(md, /`src\/a\.mjs` — replaced var with const/);
+  assert.match(md, /## Needs you/);
+  assert.match(md, /`src\/rank\.mjs` \(`javascript:S8786`\) — rule excluded by policy/);
+  assert.match(md, /`src\/auth\.mjs` \(`javascript:S2068`\) — BLOCKER is outside ALLOWED_SEVERITIES/);
+  assert.match(md, /## What to do now/);
+  assert.match(md, /1\. Review any changes with `git diff`\./);
+  assert.match(md, /2\. Run `npm test` to verify everything passes\./);
+
+  const cleanState = sampleState();
+  cleanState.status = 'completed';
+  cleanState.stopReason = 'completed';
+  cleanState.order = ['A'];
+  cleanState.issues = { A: state.issues.A };
+  const cleanMd = renderRootMarkdown(buildReport(cleanState));
+  assert.match(cleanMd, /Nothing needs your attention/);
+});
+
+test('interrupted run with only audit.jsonl generates Report.md from audit log', () => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nightcrew-audit-report-'));
+  try {
+    const runId = '20261226-030337-test';
+    const runDir = path.join(rootDir, 'runs', runId);
+    fs.mkdirSync(runDir, { recursive: true });
+    const records = [
+      { ts: '2026-12-25T21:33:37.000Z', runId, seq: 1, action: 'run.start', result: 'start', detail: 'demo=false resume=false verified-with="npm test"' },
+      { ts: '2026-12-25T21:33:39.000Z', runId, seq: 2, action: 'scout.done', result: 'ok', detail: 'source=sonarqube fetched=3 inScope=1 rejected=2' },
+      { ts: '2026-12-25T21:33:39.100Z', runId, seq: 3, action: 'issue.skipped', issueKey: 'K1', file: 'src/rank.mjs', result: 'skipped', detail: 'rule excluded by policy (javascript:S8786); regex rewrite can change behaviour; needs manual review' },
+      { ts: '2026-12-25T21:33:39.500Z', runId, seq: 4, action: 'issue.attempt', issueKey: 'K2', file: 'src/index.mjs', result: 'start', detail: 'rank #1: severity MINOR, effort 5min' },
+    ];
+    fs.writeFileSync(path.join(runDir, 'audit.jsonl'), records.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+
+    const reconstructed = stateFromAudit(runDir, records);
+    assert.equal(reconstructed.status, 'interrupted');
+    assert.equal(reconstructed.counters.fetched, 3);
+    assert.equal(reconstructed.counters.inScope, 1);
+    assert.equal(reconstructed.counters.skipped, 1);
+
+    const lines = [];
+    const code = generateReportForRun(runId, {
+      cwd: rootDir,
+      runsDir: path.join(rootDir, 'runs'),
+      out: (line) => lines.push(line),
+    });
+    assert.equal(code, 0);
+
+    const reportPath = path.join(rootDir, ROOT_REPORT_MARKDOWN);
+    assert.ok(fs.existsSync(reportPath));
+    const md = fs.readFileSync(reportPath, 'utf8');
+    assert.match(md, /interrupted/);
+    assert.match(md, /Checked 3 issues \(1 in scope\)/);
+    assert.match(md, /`src\/rank\.mjs` \(`javascript:S8786`\)/);
+    assert.match(md, /`src\/index\.mjs` — run was interrupted before this fix finished/);
+    assert.match(md, /runs\/20261226-030337-test\/audit\.jsonl/);
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
   }
 });
